@@ -1,0 +1,56 @@
+name: Keep Alive Ping
+
+on:
+  schedule:
+    - cron: '*/8 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: keep-alive-ping
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping URLs from secret
+        env:
+          PING_URLS: ${{ secrets.PING_URLS }}
+        run: |
+          if [ -z "$PING_URLS" ]; then
+            echo "::error::PING_URLS secret is missing or empty"
+            exit 1
+          fi
+
+          pids=()
+          while IFS= read -r url || [ -n "$url" ]; do
+            url=$(printf '%s' "$url" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            if [ -z "$url" ] || [[ "$url" == \#* ]]; then
+              continue
+            fi
+            (
+              err_file=$(mktemp)
+              trap 'rm -f "$err_file"' EXIT
+              if result=$(curl -sS -L -o /dev/null -w "%{http_code} %{time_total}" --connect-timeout 15 --max-time 90 "$url" 2>"$err_file"); then
+                http_code=$(echo "$result" | awk '{print $1}')
+                time_total=$(echo "$result" | awk '{print $2}')
+                echo "-> $url : HTTP $http_code (${time_total}s)"
+                if [ "$http_code" -ge 400 ] || [ "$http_code" -eq 0 ]; then
+                  echo "::warning::Unhealthy response ($http_code) from $url"
+                fi
+              else
+                exit_code=$?
+                err_msg=$(tr '\n' ' ' < "$err_file")
+                echo "-> $url : FAILED (exit $exit_code) $err_msg"
+                echo "::warning::Ping failed for $url (exit $exit_code): $err_msg"
+              fi
+            ) &
+            pids+=($!)
+          done < <(printf '%s\n' "$PING_URLS")
+
+          for pid in "${pids[@]}"; do
+            wait "$pid" || true
+          done
